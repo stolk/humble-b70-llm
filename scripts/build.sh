@@ -8,7 +8,7 @@
 # silently skipped and only surfaced later as a confusing build error.
 # patches/ is kept as the record of the original upstream deltas.
 #
-#   vllm             upstream main 8530a778f7 (2026-11-01, torch 2.14)
+#   vllm             upstream main 3c38d2b8a6 (2026-12-03, torch 2.15)
 #                    + production deltas: host-staged collectives, INT8
 #                      lm_head, GDN fallback for a partial final MTP group
 #                    + host-staged all-reduce through /dev/shm, not gloo
@@ -16,13 +16,13 @@
 #                    + all-reduce by writing into the peer GPU's memory
 #                      (VLLM_XPU_PEER_ALLREDUCE=1, needs ext/xpu_peer;
 #                      TP=2 prefill 1451 -> 2137 tok/s at 8K)
-#                    (branch humble-b70-main-20261101)
-#   vllm-xpu-kernels upstream main (bdf9ac0; has #600)
+#                    (branch humble-b70-main-20261203)
+#   vllm-xpu-kernels upstream main 671f120 (2026-11-27, torch 2.15,
+#                    oneDNN v3.14.2)
 #                    + patches/vllm-xpu-kernels/0001
 #                    + the two source files 0001 references but never ships
 #                    + primitive-cache fix for bf16/fp16 INT8 weight scales
-#                    + oneDNN v3.14-rc instead of rls-v3.13
-#                    (branch humble-b70-main)
+#                    (branch humble-b70-main-20261201)
 #   ext/xpu_peer     all-reduce through peer GPU memory (Level Zero IPC),
 #                    built from this repo
 set -euo pipefail
@@ -30,9 +30,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 
 VLLM_URL=https://github.com/stolk/vllm.git
-VLLM_SHA=e95d843f51836dd854c1e7a1c341e3cbaaf6750c
+VLLM_SHA=ccdc961697685c5fb701067a8a350a9e8d3bf289
 KERNELS_URL=https://github.com/stolk/vllm-xpu-kernels.git
-KERNELS_SHA=63ef9b9bf668ebfdfa871c74460b8820b6024b48
+KERNELS_SHA=8c60e5ba9ef2df09781ee4f024f3f71ae6767500
 
 echo "== humble-b70 build =="
 echo "vLLM:    $VLLM_SHA"
@@ -82,10 +82,11 @@ uv venv --seed --clear --python 3.12 .venv  # --seed: newer uv omits pip; --clea
 # unavailable). The XPU wheels now live on PyTorch's own channel.
 "$HERE/.venv/bin/pip" install --extra-index-url \
   https://download.pytorch.org/whl/xpu \
-  "torch==2.14.0+xpu"
+  "torch==2.15.0+xpu"
 
 # 4. kernels wheel (source build; see docs/drivers.md for toolchain)
-#    - oneAPI compiler on PATH (source setvars.sh or install via apt)
+#    - oneAPI compiler on PATH, the release torch's runtime pins (2026.1 for
+#      torch 2.15): source /opt/intel/oneapi/compiler/2026.1/env/vars.sh
 #    - the reduced attention presets avoid compiling unused template variants
 #      (and their 7-12 GB compiler peaks)
 #    - MAX_JOBS defaults to 12, sized for 128 GB RAM: each chunk_prefill
@@ -128,31 +129,31 @@ KERNELS_WHEEL="dist/$(basename "${wheels[0]}")"
 
 # 5. install vLLM (editable) + kernels wheel
 # The real Triton for XPU is triton-xpu, on the PyTorch XPU channel; it must
-# match the torch release (3.8.0 for torch 2.14).
+# match the torch release (3.9.0 for torch 2.15).
 "$HERE/.venv/bin/pip" install --extra-index-url \
-  https://download.pytorch.org/whl/xpu "triton-xpu==3.8.0"
+  https://download.pytorch.org/whl/xpu "triton-xpu==3.9.0"
 # vLLM's own compile units are light; VLLM_MAX_JOBS lets them use more cores
 # than the memory-hungry kernels build above.
-# requirements/xpu.txt names extra indexes: wheels.vllm.ai (for the
-# triton==3.8.0+xpu shim, which just requires triton-xpu) and the
-# vllm-xpu-kernels release index (the only one with its pinned
-# vllm_xpu_kernels==0.1.16, replaced by $KERNELS_WHEEL below). pip ignores
-# index lines when it reads requirements through setup.py. Pass them here.
+# requirements/xpu.txt names package sources: wheels.vllm.ai (for the
+# triton==3.9.0+xpu shim, which just requires triton-xpu) and the
+# vllm-xpu-kernels release page (the only source of its pinned
+# vllm_xpu_kernels==0.1.17, replaced by $KERNELS_WHEEL below). pip ignores
+# index and find-links lines when it reads requirements through setup.py.
+# Pass them here.
 MAX_JOBS="${VLLM_MAX_JOBS:-$MAX_JOBS}" \
   "$HERE/.venv/bin/pip" install --no-build-isolation \
     --extra-index-url https://wheels.vllm.ai/xpu/ \
     --extra-index-url https://download.pytorch.org/whl/xpu \
-    --extra-index-url https://vllm-project.github.io/vllm-xpu-kernels/whl \
+    --find-links https://vllm-project.github.io/vllm-xpu-kernels/whl/vllm-xpu-kernels/ \
     -e src/vllm
 "$HERE/.venv/bin/pip" install --force-reinstall --no-deps "$KERNELS_WHEEL"
-# 6. oneCCL 2022.1.2 over torch 2.14's exact pin (2022.1.1). In 2022.1.1 an
-#    all-reduce captured in an XPU graph is a no-op on replay: each rank keeps
-#    its own partial sum, so TP=2 with graphs (the default) decodes garbage
-#    and the quality gate fails; eager mode and TP=1 are fine. 2022.1.2 (and
-#    2022.0) replay correctly. Repro: /usr/src/intel/repro/xccl_graph_replay.py.
-#    Last step on purpose: resolving vLLM's dependencies would put torch's
-#    pinned 2022.1.1 back.
-"$HERE/.venv/bin/pip" install --no-deps "oneccl==2022.1.2" "oneccl-devel==2022.1.2"
+# 6. oneCCL must not be 2022.1.0/2022.1.1: there an all-reduce captured in an
+#    XPU graph is a no-op on replay, so TP=2 with graphs (the default) decodes
+#    garbage. torch 2.15 pins the fixed 2022.1.2. Repro:
+#    /usr/src/intel/repro/xccl_graph_replay.py.
+oneccl=$("$HERE/.venv/bin/pip" show oneccl | sed -n 's/^Version: //p')
+[[ $oneccl != 2022.1.[01] ]] ||
+  { echo "ERROR: oneCCL $oneccl replays graph all-reduces as no-ops" >&2; exit 1; }
 # 7. xpu_peer: TP=2 all-reduce by writing into the peer GPU's memory
 #    (VLLM_XPU_PEER_ALLREDUCE=1). Built against the torch just installed,
 #    with the oneAPI compiler on PATH; tests in ext/xpu_peer/tests.
